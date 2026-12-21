@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rover control</title>
+<style>
+:root{--bg:#f3f5f6;--panel:#fff;--ink:#17232b;--dim:#5d6b75;--line:#d5dde2;--tof:#0a7ea4;--sonar:#b45f06;--bad:#c62828;--ok:#2e7d32;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#10171c;--panel:#18222a;--ink:#e7eef2;--dim:#93a3ae;--line:#2b3943;--tof:#4fc3e8;--sonar:#f0a44b;--bad:#ef5350;--ok:#66bb6a;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:12px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr) 260px;align-items:start}
+header,#banner{grid-column:1/-1}header{display:flex;gap:14px;flex-wrap:wrap;color:var(--dim)}
+.ok{color:var(--ok)}.bad{color:var(--bad);font-weight:700}
+#banner:empty{display:none}#banner{background:var(--bad);color:#fff;padding:8px 12px;border-radius:6px;font-weight:700}
+.col{display:grid;gap:12px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
+#video{aspect-ratio:16/9;background:#000;border-radius:8px;position:relative;overflow:hidden}
+#cam{width:100%;height:100%;object-fit:contain}#novideo{position:absolute;inset:0;display:grid;place-items:center;color:#ccc}#novideo[hidden]{display:none}
+#readings{display:flex;gap:20px;flex-wrap:wrap}.val{font-size:20px;font-variant-numeric:tabular-nums}
+h2,.sub{margin:0;font-size:12px;font-weight:400;color:var(--dim)}#c-tof h2{color:var(--tof)}#c-sonar h2{color:var(--sonar)}
+.near .val{color:var(--bad)}.stale .val{opacity:.4}
+.graph{width:100%;height:110px;display:block;margin-bottom:8px}
+button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;cursor:pointer;touch-action:none;user-select:none}
+button:disabled{opacity:.4}button:focus-visible{outline:2px solid var(--tof)}
+#estop{background:var(--bad);color:#fff;font-size:22px;font-weight:700;padding:14px;width:100%}
+#clear{width:100%;margin-top:6px}
+#pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#pad button{height:64px;font-size:20px}#pad .held{background:var(--tof);color:#fff}
+#power{width:100%}#hint,#msg{color:var(--bad);min-height:1.4em}
+#events{list-style:none;margin:6px 0 0;padding:0;max-height:160px;overflow:auto;font-size:12px}
+@media (max-width:700px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+  <header><span id="p-conn">connecting…</span><span id="p-link">link ?</span><span id="p-mode">mode ?</span><span id="p-rtt">rtt —</span></header>
+  <div id="banner"></div>
+  <div class="col">
+    <div id="video"><img id="cam" alt="Phone camera"><div id="novideo">No video from the phone</div></div>
+    <div class="panel"><h2>Map (rough: position is estimated). Forward at start is up</h2><img id="map" alt="Occupancy map" style="display:block;width:100%;max-width:480px;margin:auto" hidden><button type="button" id="map_reset" style="width:100%;margin-top:6px">Reset map</button></div>
+    <div class="panel">
+      <div id="readings">
+        <div id="c-tof"><h2>ToF</h2><div class="val" id="v-tof">—</div><div class="sub" id="s-tof"></div></div>
+        <div id="c-sonar"><h2>Sonar</h2><div class="val" id="v-sonar">—</div><div class="sub" id="s-sonar"></div></div>
+        <div id="c-bat"><h2>Battery</h2><div class="val" id="v-bat">—</div><div class="sub" id="s-bat"></div></div>
+      </div>
+      <h2>Distance, cm: <span style="color:var(--tof)">ToF</span>, <span style="color:var(--sonar)">sonar</span> (dashed line = guard)</h2><canvas id="g-dist" class="graph"></canvas>
+      <h2>Acceleration, m/s² (gravity removed)</h2><canvas id="g-accel" class="graph"></canvas>
+      <h2>Rotation, deg/s</h2><canvas id="g-gyro" class="graph"></canvas>
+      <div class="sub">Phone axes, last 15 s: <span style="color:var(--tof)">x</span> <span style="color:var(--sonar)">y</span> <span style="color:var(--ok)">z</span></div>
+    </div>
+    <details class="panel"><summary>Events</summary><ul id="events"></ul></details>
+  </div>
+  <div class="col">
+    <div><button id="estop" type="button" aria-label="Emergency stop">E-STOP</button>
+      <button id="clear" type="button" disabled>Clear E-STOP</button></div>
+    <div class="panel">
+      <div id="pad">
+        <span></span><button type="button" data-dir="forward" aria-label="Forward">▲</button><span></span>
+        <button type="button" data-dir="left" aria-label="Spin left">◀</button><button type="button" id="softstop">Stop</button><button type="button" data-dir="right" aria-label="Spin right">▶</button>
+        <span></span><button type="button" data-dir="back" aria-label="Reverse">▼</button><span></span>
+      </div>
+      <button type="button" id="record" aria-pressed="false" style="width:100%;margin-top:6px" disabled>Record (R)</button>
+      <button type="button" id="torch" aria-pressed="false" style="width:100%;margin-top:6px">Light (F)</button>
+      <button type="button" id="auto" style="width:100%;margin-top:6px">Start auto (M)</button>
+      <div id="hint"></div><div id="msg"></div>
+      <label>Power <b id="powerv">60</b>%<input id="power" type="range" min="30" max="100" step="5" value="60"></label>
+      <div class="sub">Hold WASD or arrows to drive. R records. X stops. Space or Esc is E-STOP.</div>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const REPEAT_MS = 150;                       // well inside one 500 ms pulse, so pulses overlap
+const KEYDIR = { ArrowUp:"forward", w:"forward", W:"forward", ArrowDown:"back", s:"back", S:"back",
+                 ArrowLeft:"left", a:"left", A:"left", ArrowRight:"right", d:"right", D:"right" };
+let ws = null, connected = false, state = null;
+let holdDir = null, holdTimer = null;
+const keysDown = [];                         // pressed drive keys, newest last
+
+// ---------- sending ----------
+function wsSend(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+function power() { return Number($("power").value); }
+
+function estop() {
+  keysDown.length = 0;
+  stopHold();
+  // two independent paths: the plain HTTP endpoint (does not need the socket) and the socket
+  fetch("/api/estop", { method: "POST", keepalive: true }).catch(() => {});
+  wsSend({ type: "estop" });
+  $("estop").textContent = "E-STOP SENT";
+  setTimeout(() => { $("estop").textContent = "E-STOP"; }, 700);
+}
+function softStop() {
+  if (!wsSend({ type: "stop" })) fetch("/api/stop", { method: "POST", keepalive: true }).catch(() => {});
+}
+function clearEstop() {
+  fetch("/api/clear", { method: "POST", headers: { "X-Rover-GUI": "1" } })
+    .then(r => r.json()).then(j => { if (!j.ok) say(j.msg); }).catch(() => say("clear failed: no connection"));
+}
+
+// ---------- hold-to-drive ----------
+// keysDown holds every pressed direction (keys and pad buttons): newest throttle + newest steering combine
+function combined() {
+  const newest = (a, b) => [...keysDown].reverse().find(d => d === a || d === b);
+  return [newest("forward", "back"), newest("left", "right")].filter(Boolean).join("-") || null;
+}
+function press(dir) { release(dir, false); keysDown.push(dir); startHold(combined()); }
+function release(dir, apply = true) {
+  const i = keysDown.indexOf(dir);
+  if (i < 0) return;
+  keysDown.splice(i, 1);
+  if (apply) { const next = combined(); if (next) startHold(next); else stopHold(); }
+}
+function sendDrive() { if (holdDir) wsSend({ type: "drive", dir: holdDir, power: power() }); }
+function startHold(dir) {
+  if (holdDir === dir) return;
+  stopHold(false);
+  holdDir = dir;
+  highlight();
+  sendDrive();
+  holdTimer = setInterval(sendDrive, REPEAT_MS);
+}
+function stopHold(sendStop = true) {
+  const was = holdDir;
+  holdDir = null;
+  clearInterval(holdTimer); holdTimer = null;
+  highlight();
+  if (was && sendStop) softStop();           // cut the pulse that is still running
+}
+function highlight() {
+  document.querySelectorAll("#pad [data-dir]").forEach(b => b.classList.toggle("held", !!holdDir && holdDir.split("-").includes(b.dataset.dir)));
+}
+
+document.querySelectorAll("#pad [data-dir]").forEach(b => {
+  b.addEventListener("pointerdown", e => { e.preventDefault(); b.setPointerCapture(e.pointerId); press(b.dataset.dir); });
+  for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(ev, () => release(b.dataset.dir));
+  b.addEventListener("contextmenu", e => e.preventDefault());
+});
+$("softstop").addEventListener("click", () => { keysDown.length = 0; stopHold(false); softStop(); });
+$("estop").addEventListener("pointerdown", e => { e.preventDefault(); estop(); });
+$("estop").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); estop(); } });
+$("clear").addEventListener("click", () => { clearEstop(); $("clear").blur(); });
+$("record").addEventListener("click", () => { wsSend({ type: "record" }); $("record").blur(); });
+$("map_reset").addEventListener("click", () => { wsSend({ type: "map_reset" }); $("map_reset").blur(); });
+$("torch").addEventListener("click", () => wsSend({ type: "torch" }));
+$("auto").addEventListener("click", () => wsSend({ type: "auto" }));
+$("power").addEventListener("input", () => { $("powerv").textContent = $("power").value; });
+
+// ---------- keyboard ----------
+// Space/Esc always mean E-STOP. We cancel keydown AND keyup for the keys we use: otherwise a focused
+// button (for example Clear) would also "click" on the Space keyup and un-latch the E-STOP at once.
+const USED = new Set([" ", "Escape", "x", "X", "f", "F", "m", "M", "r", "R", ...Object.keys(KEYDIR)]);
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || !USED.has(e.key)) return;
+  e.preventDefault();
+  if (e.key === " " || e.key === "Escape") { if (!e.repeat) estop(); return; }
+  if (e.key === "x" || e.key === "X") { if (!e.repeat) { keysDown.length = 0; stopHold(false); softStop(); } return; }
+  if (e.key === "f" || e.key === "F") { if (!e.repeat) wsSend({ type: "torch" }); return; }
+  if (e.key === "m" || e.key === "M") { if (!e.repeat) wsSend({ type: "auto" }); return; }
+  if (e.key === "r" || e.key === "R") { if (!e.repeat) wsSend({ type: "record" }); return; }
+  if (e.repeat) return;
+  press(KEYDIR[e.key]);
+}, true);
+window.addEventListener("keyup", e => {
+  if (!USED.has(e.key)) return;
+  e.preventDefault();
+  const dir = KEYDIR[e.key];
+  if (!dir) return;
+  release(dir);
+}, true);
+window.addEventListener("blur", () => { keysDown.length = 0; stopHold(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { keysDown.length = 0; stopHold(); } });
+
+// ---------- video + graph ----------
+const map = $("map");
+map.onload = () => { map.hidden = false; setTimeout(nextMap, 700); };
+map.onerror = () => { map.hidden = true; setTimeout(nextMap, 2000); };
+function nextMap() { map.src = "/map.png?" + Date.now(); }
+nextMap();
+const cam = $("cam");
+function nextFrame() { cam.src = "/frame.jpg?t=" + Date.now(); }
+cam.onload = () => { $("novideo").hidden = true; cam.style.visibility = ""; setTimeout(nextFrame, 80); };
+cam.onerror = () => { $("novideo").hidden = false; cam.style.visibility = "hidden"; setTimeout(nextFrame, 1000); };
+nextFrame();
+const history = [];
+function plot(t, imu, tof, sonar, guard) {
+  history.push({ t, tof, sonar, accel: imu && imu.accel, gyro: imu && imu.gyro });
+  while (history.length && t - history[0].t > 15) history.shift();
+  drawDist(t, guard);
+  drawAxes("g-accel", "accel", t, 2);
+  drawAxes("g-gyro", "gyro", t, 30);
+}
+function drawDist(now, guard) {
+  const c = $("g-dist"), x = c.getContext && c.getContext("2d");
+  if (!x) return;
+  const w = c.width = c.clientWidth, h = c.height = c.clientHeight;
+  const col = n => getComputedStyle(document.documentElement).getPropertyValue(n);
+  const py = v => h - Math.min(v, 200) / 200 * (h - 4) - 2;       // fixed 0..200 cm
+  x.fillStyle = col("--dim"); x.fillText("200", 2, 10); x.fillText("0", 2, h - 3);
+  x.strokeStyle = col("--line"); x.setLineDash([5, 5]);
+  x.beginPath(); x.moveTo(0, py(guard)); x.lineTo(w, py(guard)); x.stroke(); x.setLineDash([]); x.lineWidth = 2;
+  for (const [key, color] of [["tof", "--tof"], ["sonar", "--sonar"]]) {
+    x.strokeStyle = col(color); x.beginPath();
+    let pen = false;
+    for (const p of history) {
+      if (p[key] === null) { pen = false; continue; }
+      const px = w - (now - p.t) / 15 * w;
+      if (pen) x.lineTo(px, py(p[key])); else x.moveTo(px, py(p[key]));
+      pen = true;
+    }
+    x.stroke();
+  }
+}
+function drawAxes(id, key, now, minRange) {
+  const c = $(id), x = c.getContext && c.getContext("2d");
+  if (!x) return;
+  const w = c.width = c.clientWidth, h = c.height = c.clientHeight;
+  const col = n => getComputedStyle(document.documentElement).getPropertyValue(n);
+  let top = minRange;                        // scale grows to fit, never below minRange
+  for (const p of history) if (p[key]) top = Math.max(top, ...p[key].map(Math.abs));
+  x.strokeStyle = col("--line"); x.beginPath(); x.moveTo(0, h / 2); x.lineTo(w, h / 2); x.stroke();
+  x.fillStyle = col("--dim"); x.fillText("\u00b1" + Math.ceil(top), 2, 10);
+  x.lineWidth = 1.5;
+  ["--tof", "--sonar", "--ok"].forEach((color, axis) => {
+    x.strokeStyle = col(color); x.beginPath();
+    let pen = false;
+    for (const p of history) {
+      if (!p[key]) { pen = false; continue; }
+      const px = w - (now - p.t) / 15 * w, py = h / 2 - p[key][axis] / top * (h / 2 - 2);
+      if (pen) x.lineTo(px, py); else x.moveTo(px, py);
+      pen = true;
+    }
+    x.stroke();
+  });
+}
+// ---------- connection ----------
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => { connected = true; render(); };
+  ws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.type === "state") { state = m; render(); }
+    else if (m.type === "ack" && !m.ok) say(m.msg);
+  };
+  ws.onclose = () => { connected = false; stopHold(false); render(); setTimeout(connect, 1000); };
+  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+}
+
+// ---------- rendering ----------
+let msgTimer = null;
+function say(text) {
+  $("msg").textContent = text;
+  clearTimeout(msgTimer); msgTimer = setTimeout(() => { $("msg").textContent = ""; }, 3000);
+}
+function fmt(v, digits) { return v === null || v === undefined ? null : v.toFixed(digits); }
+function level(card, cm, guard, stale) {
+  card.classList.toggle("stale", stale);
+  card.classList.toggle("near", !stale && cm !== null && cm < guard);
+  card.classList.toggle("mid", !stale && cm !== null && cm >= guard && cm < guard * 2);
+}
+function setPill(el, text, cls) { el.textContent = text; el.className = cls || ""; }
+
+function render() {
+  setPill($("p-conn"), connected ? "GUI connected" : "GUI disconnected", connected ? "ok" : "bad");
+  const banner = $("banner");
+  document.querySelectorAll("#pad button").forEach(b => { b.disabled = !connected && b.dataset.dir !== undefined; });
+  if (!state) { banner.className = connected ? "" : "offline"; banner.textContent = connected ? "" : "No connection to the GUI server. E-STOP still tries the HTTP endpoint."; return; }
+  const s = state, r = s.ranges, g = s.guard_cm;
+
+  setPill($("p-link"), s.link.ok ? "link ok" : "link LOST?", s.link.ok ? "ok" : "bad");
+  setPill($("p-mode"), "mode " + s.mode, s.estop ? "bad" : "");
+  setPill($("p-rtt"), "rtt " + (s.link.rtt_ms === null ? "—" : Math.round(s.link.rtt_ms) + " ms"), "");
+
+  if (s.estop) { banner.className = "estop"; banner.textContent = "E-STOP LATCHED — motors disabled until you press Clear"; }
+  else if (!connected) { banner.className = "offline"; banner.textContent = "No connection to the GUI server. E-STOP still tries the HTTP endpoint."; }
+  else { banner.className = ""; banner.textContent = ""; }
+  $("clear").disabled = !s.estop; $("clear").classList.toggle("armed", s.estop);
+
+  const side = r.servo_deg !== null && Math.abs(r.servo_deg) > 15;
+  const tof = fmt(r.tof_cm, 1), sonar = fmt(r.sonar_cm, 0);
+  $("v-tof").innerHTML = tof === null ? "<small>no target</small>" : tof + " <small>cm</small>";
+  $("v-sonar").innerHTML = sonar === null ? "<small>no echo</small>" : sonar + " <small>cm</small>";
+  $("s-tof").textContent = r.age_s === null ? "no data" : (side ? "pointing " + r.servo_deg.toFixed(0) + "° (not ahead)" : "ahead, near-field") + (r.stale ? " · STALE" : "");
+  $("s-sonar").textContent = r.age_s === null ? "no data" : (r.stale ? "STALE · " : "") + "guard " + g.toFixed(0) + " cm";
+  level($("c-tof"), r.tof_cm, g, r.stale); level($("c-sonar"), r.sonar_cm, g, r.stale);
+
+  $("record").disabled = !connected || typeof s.recording !== "boolean";
+  $("record").textContent = s.recording ? "● Stop recording (R)" : "Record (R)";
+  $("record").setAttribute("aria-pressed", String(!!s.recording));
+  $("torch").textContent = s.torch ? "Light on (F)" : "Light (F)";
+  $("torch").setAttribute("aria-pressed", String(!!s.torch));
+  $("auto").textContent = s.mode === "auto" ? "Stop auto (M)" : "Start auto (M)";
+  plot(s.t, s.imu, r.stale ? null : r.tof_cm, r.stale ? null : r.sonar_cm, g);
+
+  const b = s.battery;
+  $("v-bat").innerHTML = b.v === null ? "—" : b.v.toFixed(2) + " <small>V</small>";
+  $("s-bat").textContent = b.v === null ? "no data" : (b.ma === null ? "" : Math.round(b.ma) + " mA") + (b.stale ? " · STALE" : "");
+  $("c-bat").classList.toggle("stale", b.stale);
+
+  $("hint").textContent = s.forward_hint ? "Forward will be refused: " + s.forward_hint : "";
+
+  const ul = $("events"); ul.textContent = "";
+  for (const ev of s.events.slice().reverse()) {
+    const li = document.createElement("li");
+    li.className = ev.level;
+    li.textContent = new Date(ev.t * 1000).toLocaleTimeString() + "  " + ev.msg;   // textContent: log text is never HTML
+    ul.appendChild(li);
+  }
+}
+render();
+connect();
+</script>
+</body>
+</html>

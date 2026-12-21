@@ -1,0 +1,13 @@
+.pio/
+.vscode/
+__pycache__/
+*.pyc
+.pytest_cache/
+src/secrets.h
+secrets.h
+secrets.json
+tests/data/run_*/
+*.zip
+
+tests/data/vision_out/
+*.bak

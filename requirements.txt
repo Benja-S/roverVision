@@ -1,0 +1,8 @@
+paho-mqtt>=2.0
+pytest
+numpy
+opencv-python
+fastapi
+uvicorn[standard]   # [standard] brings the WebSocket library
+httpx               # tests only (fastapi TestClient)
+transformers      # vision; install torch first, CUDA build from pytorch.org
